@@ -94,8 +94,14 @@ hermes_activation_current() {
     [ -f "$stamps/.project-root" ] && [ -f "$stamps/.test-environment" ] || return 1
     local owner="$repo" recorded
     recorded="$(< "$stamps/.project-root")"
+    owner="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :)"
+    if [ -n "$owner" ]; then
+        owner="$(cd "$owner/.." && pwd -P)" || return 1
+    else
+        owner="$(cd "$repo" && pwd -P)" || return 1
+    fi
     if command -v cygpath >/dev/null 2>&1; then
-        owner="$(cygpath -am "$repo")" || return 1
+        owner="$(cygpath -am "$owner")" || return 1
         recorded="${recorded//\\//}"
         [ "${owner,,}" = "${recorded,,}" ] || return 1
     else

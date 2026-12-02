@@ -29,6 +29,32 @@ def test_install_runtime_selection_is_scoped_and_read_only(tmp_path, monkeypatch
     assert runtime_paths.selected_venv(first) == generation
 
 
+def test_worktree_reuses_owner_install_state_and_keeps_store_guard(tmp_path, monkeypatch):
+    from pm import environments as runtime_paths
+    import sys
+
+    owner = tmp_path / "repo"
+    worktree = owner / ".worktrees" / "task"
+    git_dir = owner / ".git" / "worktrees" / "task"
+    worktree.mkdir(parents=True)
+    git_dir.mkdir(parents=True)
+    (worktree / ".git").write_text("gitdir: ../../.git/worktrees/task\n", encoding="utf-8")
+    monkeypatch.setattr(runtime_paths, "installs_root", lambda: tmp_path / "installs")
+
+    assert runtime_paths.install_key(worktree) == runtime_paths.install_key(owner)
+    assert runtime_paths.install_state_dir(worktree) == runtime_paths.install_state_dir(owner)
+    stamps = tmp_path / "stamps"
+    runtime_paths.record_activation_inputs(stamps, {}, worktree, test_environment=False)
+    assert (stamps / ".project-root").read_text(encoding="utf-8") == str(owner.resolve())
+
+    store = tmp_path / "tools"
+    monkeypatch.setattr(runtime_paths, "store_root", lambda _: store)
+    monkeypatch.setattr(sys, "prefix", str(store / "python"))
+    monkeypatch.setattr(sys, "base_prefix", str(store / "python"))
+    with pytest.raises(runtime_paths.NoCommittedEnvironment):
+        runtime_paths._require_own_dependencies(worktree)
+
+
 def test_boot_uses_one_selected_dependency_tree_in_fresh_process(tmp_path, monkeypatch):
     import os
     import subprocess
