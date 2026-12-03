@@ -55,6 +55,24 @@ def install_state_dir(project_root: Path) -> Path:
     return named_install_state_dir() or installs_root() / install_key(project_root)
 
 
+def linked_worktree_parent(project_root: Path) -> Path | None:
+    """Return a linked worktree's main checkout without invoking Git."""
+    try:
+        gitdir = (Path(project_root) / ".git").read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        return None
+    gitdir = gitdir.splitlines()[0] if gitdir else ""
+    if not gitdir.startswith("gitdir:"):
+        return None
+    path = Path(gitdir.removeprefix("gitdir:").strip())
+    if not path.is_absolute():
+        path = Path(project_root) / path
+    path = path.resolve()
+    if path.parent.name != "worktrees" or path.parent.parent.name != ".git":
+        return None
+    return path.parent.parent.parent.resolve()
+
+
 def refuse_dependency_change() -> None:
     """Refuse to build a dependency environment from a process whose launcher named its state folder.
 
@@ -332,7 +350,17 @@ def selected_venv(project_root: Path) -> Path:
     ``flush_before_selecting``, so the ``pyvenv.cfg`` probe below is a sanity
     check against a vanished tree, not the durability guarantee.
     """
-    return _recorded_venv(project_root) or base_venv(project_root)
+    return (
+        _recorded_venv(project_root)
+        or (
+            _recorded_venv(parent)
+            if named_install_state_dir() is None
+            and not runtime_facts_path(project_root).is_file()
+            and (parent := linked_worktree_parent(project_root)) is not None
+            else None
+        )
+        or base_venv(project_root)
+    )
 
 
 def committed_venv(project_root: Path) -> Path | None:
@@ -343,7 +371,13 @@ def committed_venv(project_root: Path) -> Path | None:
     Python mixes ABIs (compiled modules vanish). PM never deletes it: ``legacy_selection`` reads its
     site-packages again whenever this install has no dependency facts.
     """
-    return _recorded_venv(project_root) or payload_venv(project_root)
+    selected = _recorded_venv(project_root) or payload_venv(project_root)
+    if selected is not None or named_install_state_dir() is not None:
+        return selected
+    parent = linked_worktree_parent(project_root)
+    if parent is not None and not runtime_facts_path(project_root).is_file():
+        return _recorded_venv(parent)
+    return None
 
 
 def _recorded_venv(project_root: Path) -> Path | None:
@@ -615,30 +649,37 @@ def activate_dependencies(project_root: Path) -> None:
     """
     import sys
 
-    state = install_state_dir(project_root)
+    effective_root = project_root
+    state = install_state_dir(effective_root)
+    if named_install_state_dir() is None and not state.is_dir():
+        parent = linked_worktree_parent(effective_root)
+        if parent is not None and install_state_dir(parent).is_dir():
+            effective_root = parent
+            state = install_state_dir(effective_root)
+
     # A folder a launcher named holds no selection of this process: nothing in it is read or replayed.
     if named_install_state_dir() is None and state.is_dir():
         from hermes_cli.runtime_state import runtime_lock, recover_publication, lease_generation
         # The lock's holder may be another profile's backend running a full dependency rebuild;
         # this process only reads the committed selection, so it proceeds without waiting rather
         # than leaving the backend unbound (see runtime_lock).
-        with runtime_lock(project_root) as held:
+        with runtime_lock(effective_root) as held:
             if held:
-                recover_publication(project_root)
-            environment = committed_venv(project_root)
+                recover_publication(effective_root)
+            environment = committed_venv(effective_root)
             if environment is None:
                 return _require_own_dependencies(project_root)
             release = lease_generation(environment)
             # Without the lock, an installer may commit a new generation between the
             # read and the lease, leaving the leased one unselected and collectable.
-            while not held and (current := committed_venv(project_root)) not in (None, environment):
+            while not held and (current := committed_venv(effective_root)) not in (None, environment):
                 release()
                 environment, release = current, lease_generation(current)
             if (built := _foreign_python(environment)) is not None:
                 release()
                 return _skip_foreign_environment(project_root, environment, built)
             selected = site_packages(environment)
-            if not selected.is_dir() and not runtime_facts_path(project_root).is_file():
+            if not selected.is_dir() and not runtime_facts_path(effective_root).is_file():
                 return
     else:
         # Sealed payloads still select once, before imports: the environment one ships is part of
