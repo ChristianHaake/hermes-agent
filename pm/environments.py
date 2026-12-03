@@ -17,8 +17,28 @@ from pathlib import Path
 from hermes_constants import get_default_hermes_root, project_venv_dir
 
 
+def _install_root(project_root: Path) -> Path:
+    """Return the checkout that owns a linked Git worktree's install state."""
+    root = Path(project_root).resolve()
+    try:
+        git_file = root / ".git"
+        if not git_file.is_file():
+            return root
+        line = git_file.read_text(encoding="utf-8-sig").splitlines()[0]
+        _, marker, value = line.partition(":")
+        git_dir = Path(value.strip())
+        if not git_dir.is_absolute():
+            git_dir = root / git_dir
+        git_dir = git_dir.resolve()
+        if marker != ":" or git_dir.parent.name != "worktrees" or git_dir.parent.parent.name != ".git":
+            return root
+        return git_dir.parent.parent.parent
+    except (OSError, IndexError):
+        return root
+
+
 def install_key(project_root: Path) -> str:
-    canonical = str(Path(project_root).resolve())
+    canonical = str(_install_root(project_root))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
@@ -172,7 +192,7 @@ def record_activation_inputs(stamps: Path, mtimes: dict[str, int], project_root:
     # The sentinel is inherited by child shells; equal input mtimes in another
     # checkout must never make their test interpreter appear current here.
     stamps.mkdir(parents=True, exist_ok=True)
-    (stamps / ".project-root").write_text(str(Path(project_root).resolve()), encoding="utf-8")
+    (stamps / ".project-root").write_text(str(_install_root(project_root)), encoding="utf-8")
     if test_environment:
         (stamps / ".test-environment").touch()
     for name, mtime in mtimes.items():

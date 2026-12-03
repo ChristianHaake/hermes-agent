@@ -34,36 +34,40 @@ def _time_out_once(conn, tid: str) -> None:
     assert tid in kbd.enforce_max_runtime(conn, signal_fn=lambda pid, sig: None)
 
 
-def test_typed_block_classifies_untyped_breaker_block(kanban_home, monkeypatch):
-    """Two timeouts trip the breaker untyped; the supervisor's typed block then
-    attaches the kind without a status flap, a synthetic run, or lost evidence."""
+def test_typed_block_does_not_classify_retryable_runtime_reports(kanban_home, monkeypatch):
+    """Repeated runtime kills are infrastructure reports, never breaker blocks."""
     monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="ceiling", assignee="worker", max_runtime_seconds=1)
         _time_out_once(conn, tid)
         assert kb.get_task(conn, tid).status == "ready"
         _time_out_once(conn, tid)
-        parked = kb.get_task(conn, tid)
-        assert (parked.status, parked.block_kind, parked.block_recurrences) == ("blocked", None, 0)
+        retryable = kb.get_task(conn, tid)
+        assert retryable is not None
+        assert (retryable.status, retryable.block_kind, retryable.block_recurrences) == ("ready", None, 0)
+        assert retryable.consecutive_failures == 0
+        assert retryable.consecutive_infrastructure_failures == 2
 
         assert kb.block_task(conn, tid, reason="needs a human decision", kind="needs_input") is True
 
         after = kb.get_task(conn, tid)
         assert (after.status, after.block_kind, after.block_recurrences) == ("blocked", "needs_input", 1)
-        assert after.consecutive_failures == parked.consecutive_failures
-        assert after.last_failure_error == parked.last_failure_error
+        assert after.consecutive_failures == 0
+        assert after.consecutive_infrastructure_failures == 2
         assert after.current_run_id is None
         kinds = [e.kind for e in kb.list_events(conn, tid)]
-        assert (kinds.count("blocked"), kinds.count("gave_up"), kinds.count("timed_out")) == (1, 1, 2)
-        assert len(kb.list_runs(conn, tid)) == 2
+        assert (kinds.count("blocked"), kinds.count("gave_up"), kinds.count("timed_out")) == (1, 0, 2)
+        assert len(kb.list_runs(conn, tid)) == 3
 
 
 def test_typed_block_still_refuses_typed_or_live_blocked_cards(kanban_home, monkeypatch):
     monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
     with kbc.connect() as conn:
-        parked = kb.create_task(conn, title="parked", assignee="worker", max_runtime_seconds=1)
-        _time_out_once(conn, parked)
-        _time_out_once(conn, parked)
+        parked = kb.create_task(conn, title="parked", assignee="worker")
+        kb.claim_task(conn, parked)
+        assert kbd._record_task_failure(
+            conn, parked, "worker defect", outcome="crashed", failure_limit=1,
+        )
         assert kb.get_task(conn, parked).status == "blocked"
         stale_run_id = conn.execute(
             "SELECT MAX(id) FROM task_runs WHERE task_id = ?", (parked,)).fetchone()[0]

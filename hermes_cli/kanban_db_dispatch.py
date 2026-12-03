@@ -690,6 +690,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                     "limit_seconds": limit,
                     "sigkill": killed,
                     "retry_status": retry_status,
+                    "infrastructure": True,
                 }
                 run_id = _kb._end_run(
                     conn, tid, outcome="timed_out", status="timed_out",
@@ -708,6 +709,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
+                infrastructure=True,
             )
     return timed_out
 
@@ -1350,6 +1352,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    report_blocked: bool = False,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1363,18 +1366,19 @@ def _record_task_failure(
     ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``. ``force_trip`` trips
     unconditionally (caller applied its own bounded-retry policy).
 
-    ``infrastructure=True``: the host refused the spawn (no restart-safe scope,
-    #114720) — nothing about the card ran, so the run and event are recorded
-    with ``infrastructure: true`` but ``consecutive_failures`` is left alone and
-    the breaker never trips; the card stays retryable and
-    :func:`check_respawn_guard` spaces the retries.
+    ``report_blocked=True`` ends a budget-limited run as a non-sticky ``blocked``
+    report; it remains eligible for explicit unblocking and never trips the breaker.
+
+    ``infrastructure=True`` records the outcome separately from worker failures:
+    it increments ``consecutive_infrastructure_failures``, leaves
+    ``consecutive_failures`` untouched, and never trips the breaker.
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     error = error[:500]
     with _kb.write_txn(conn):
         row = conn.execute(
-            "SELECT consecutive_failures, status, max_retries, current_run_id "
+            "SELECT consecutive_failures, consecutive_infrastructure_failures, status, max_retries, current_run_id "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if row is None:
@@ -1384,7 +1388,8 @@ def _record_task_failure(
             if release_claim
             else ("review" if row["status"] == "review" else "ready")
         )
-        failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
+        failures = int(row["consecutive_failures"]) + (0 if infrastructure or report_blocked else 1)
+        infrastructure_failures = int(row["consecutive_infrastructure_failures"]) + (1 if infrastructure else 0)
 
         # Per-task override wins over caller-supplied and default thresholds.
         task_override = _kb._row_get(row, "max_retries")
@@ -1393,25 +1398,29 @@ def _record_task_failure(
         else:
             effective_limit, limit_source = int(failure_limit), "dispatcher"
 
-        if infrastructure or not (force_trip or failures >= effective_limit):
+        if infrastructure or report_blocked or not (force_trip or failures >= effective_limit):
             if release_claim:
-                # Spawn path: restore the claimed source phase + clear claim.
+                # The normal infra path restores the source phase. A budget report
+                # deliberately stays non-sticky ``blocked`` for an operator report.
                 conn.execute(
                     "UPDATE tasks SET status = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                    "consecutive_failures = ?, last_failure_error = ? "
+                    "consecutive_failures = ?, consecutive_infrastructure_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status = 'running'",
-                    (retry_status, failures, error, task_id),
+                    ("blocked" if report_blocked else retry_status, failures, infrastructure_failures, error, task_id),
                 )
             else:
                 conn.execute(
                     "UPDATE tasks SET consecutive_failures = ?, "
-                    "last_failure_error = ? WHERE id = ?",
-                    (failures, error, task_id),
+                    "consecutive_infrastructure_failures = ?, last_failure_error = ? WHERE id = ?",
+                    (failures, infrastructure_failures, error, task_id),
                 )
             # Timeout/crash path's caller already emitted its own event.
             if end_run:
                 detail = {"failures": failures, "retry_status": retry_status}
+                if report_blocked:
+                    detail["sticky"] = False
+                    detail["budget_exhausted"] = True
                 if infrastructure:
                     detail["infrastructure"] = True
                 run_id = _kb._end_run(

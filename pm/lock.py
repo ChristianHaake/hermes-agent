@@ -367,7 +367,7 @@ def _record_install_state() -> None:
     once it proves the checkout deleted. A checkout that only ever ran ``ensure`` (a sealed or
     resident runtime commits no dependency state) would otherwise own pins no state dir backs,
     and another checkout's gc reclaimed them while it still ran on them."""
-    from pm.environments import installs_root
+    from pm.environments import _install_root, installs_root
     from pm.paths import repo_root
 
     record = installs_root() / install_owner() / "inputs" / ".project-root"
@@ -375,7 +375,7 @@ def _record_install_state() -> None:
         os.utime(record.parent)  # a use, for the orphan sweep's retention clock
     else:
         record.parent.mkdir(parents=True, exist_ok=True)
-        record.write_text(str(repo_root().resolve()), encoding="utf-8")
+        record.write_text(str(_install_root(repo_root())), encoding="utf-8")
 
 
 def _with_history(fact: dict, old) -> dict:
