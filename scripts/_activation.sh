@@ -38,7 +38,16 @@ hermes_bootstrap_python() {
                      "$repo/venv/bin/python" "$repo/venv/Scripts/python.exe"; do
         [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
     done
-    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "${HERMES_HOME:-$HOME/.hermes}/tools"; do
+    # Stores in priority order: the explicit runtime dir, the sibling checkout's
+    # store, the profile's own store, and last the shared default home's store.
+    # A profile home (HERMES_HOME=~/.hermes/profiles/<name>) holds no tools store
+    # of its own, so without that last entry a profile-scoped shell finds no
+    # interpreter at all. It is skipped when it IS the profile store, so no
+    # store is searched twice.
+    local profile_store="${HERMES_HOME:-$HOME/.hermes}/tools"
+    local shared_store="$HOME/.hermes/tools"
+    [ "$shared_store" = "$profile_store" ] && shared_store=""
+    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "$profile_store" "$shared_store"; do
         [ -n "$store" ] || continue
         for candidate in "$store"/python-*/bin/python3 "$store"/python-*/python.exe \
                          "$store"/python-*/bin/python "$store"/python-*/bin/python.exe; do

@@ -617,6 +617,7 @@ class Task:
     idempotency_key: Optional[str] = None
     # Column semantics: see SCHEMA_SQL.
     consecutive_failures: int = 0
+    consecutive_infrastructure_failures: int = 0
     worker_pid: Optional[int] = None
     last_failure_error: Optional[str] = None
     max_runtime_seconds: Optional[int] = None
@@ -653,6 +654,7 @@ class Task:
             # Pre-migration fallbacks (spawn_failures / last_spawn_error) are only
             # reachable on a DB never opened since the rename migration landed.
             consecutive_failures=g("consecutive_failures", g("spawn_failures", 0)),
+            consecutive_infrastructure_failures=g("consecutive_infrastructure_failures", 0),
             last_failure_error=g("last_failure_error", g("last_spawn_error")),
             skills=skills_value,
             goal_mode=bool(g("goal_mode")),
@@ -798,11 +800,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     tenant               TEXT,
     result               TEXT,
     idempotency_key      TEXT,
-    -- Unified consecutive-failure counter. Incremented on spawn
-    -- failure, timeout, or crash; reset only on successful completion.
-    -- The circuit breaker in _record_task_failure trips when this
-    -- exceeds DEFAULT_FAILURE_LIMIT consecutive non-successes.
+    -- Circuit-breaker count for worker failures only. Infrastructure outcomes
+    -- are tracked separately and never make a task sticky/blocked.
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    consecutive_infrastructure_failures INTEGER NOT NULL DEFAULT 0,
     worker_pid           INTEGER,
     -- Restart-stable fingerprint of worker_pid ("<boot/instantiation epoch>|<start time>",
     -- kanban_db_dispatch._process_fingerprint) recorded at spawn: liveness and kills require pid
@@ -1429,6 +1430,7 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
             # The failure streak is per task/profile; a new profile starts fresh.
             conn.execute(
                 "UPDATE tasks SET assignee = ?, consecutive_failures = 0, "
+                "consecutive_infrastructure_failures = 0, "
                 "last_failure_error = NULL WHERE id = ?", (profile, task_id),
             )
         else:
@@ -1947,12 +1949,12 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     releases it; a task with no such event at all (direct DB edit) auto-recovers.
     """
     row = conn.execute(
-        "SELECT kind FROM task_events "
+        "SELECT kind, payload FROM task_events "
         "WHERE task_id = ? AND kind IN ('blocked', 'unblocked') "
         "ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
     if row and row["kind"] == "blocked":
-        return True
+        return _json_dict(row["payload"]).get("sticky") is not False
     trip = conn.execute(
         "SELECT payload FROM task_events "
         "WHERE task_id = ? AND kind = 'gave_up' AND id > COALESCE("
@@ -3541,7 +3543,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         # is a fresh start for the retry budget.
         cur = conn.execute(
             "UPDATE tasks SET status = ?, current_run_id = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL "
+            "consecutive_failures = 0, consecutive_infrastructure_failures = 0, last_failure_error = NULL "
             "WHERE id = ? AND status IN ('blocked', 'scheduled')", (new_status, task_id),
         )
         if cur.rowcount != 1:
@@ -3653,7 +3655,8 @@ def invalidate_descendants_for_parent_reopen(
             conn.execute(
                 "UPDATE tasks SET status = 'todo', completed_at = NULL, "
                 "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "current_run_id = NULL, consecutive_failures = 0 WHERE id = ?", (row["id"],),
+                "current_run_id = NULL, consecutive_failures = 0, "
+                "consecutive_infrastructure_failures = 0 WHERE id = ?", (row["id"],),
             )
             entry = {
                 "id": row["id"], "prior_status": previous_status,

@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 
 from pm.environments import ACTIVATION_INPUTS, activation_input_mtimes, record_activation_inputs
-from tests.pm.activation_support import bash, posix
+from tests.pm.activation_support import bash, child_env, posix
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUNNER = REPO_ROOT / "scripts" / "run-in-hermes-env"
@@ -178,3 +178,37 @@ def test_no_command_is_a_usage_error(checkout: Path):
     run = _run_in(checkout, sentinel=None)
     assert run.returncode == 2
     assert "usage" in run.stderr
+
+
+def test_bootstrap_python_falls_back_to_shared_home_tools_for_profile_home(tmp_path: Path):
+    """A profile-local HERMES_HOME still resolves the shared bootstrap install.
+
+    The profile home has no tools store of its own; the shared one under the
+    default home holds the interpreter, so the activation must reach it.
+    """
+    repo = tmp_path / "checkout"
+    activation = repo / "scripts" / "_activation.sh"
+    activation.parent.mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "scripts" / "_activation.sh", activation)
+
+    home = tmp_path / "home"
+    shared_python = home / ".hermes" / "tools" / "python-test" / "bin" / "python3"
+    _shim(shared_python)
+    profile_home = home / ".hermes" / "profiles" / "worker"
+
+    env = child_env()
+    env["HOME"] = posix(home)
+    env["HERMES_HOME"] = posix(profile_home)
+    env.pop("HERMES_RUNTIME_DIR", None)
+
+    run = subprocess.run(
+        [bash(), "-c", f'. "{posix(activation)}"; hermes_bootstrap_python "{posix(repo)}"'],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
+
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == posix(shared_python)

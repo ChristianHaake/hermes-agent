@@ -165,7 +165,7 @@ def test_pending_response_does_not_mask_later_terminal_exit(
     assert agent._handle_max_iterations_called is False
 
 
-def test_pending_response_records_kanban_timeout(monkeypatch):
+def test_pending_response_records_non_sticky_kanban_budget_report(monkeypatch):
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
     monkeypatch.setenv("HERMES_KANBAN_TASK", "task-123")
     record = MagicMock(name="record_task_failure")
@@ -186,9 +186,10 @@ def test_pending_response_records_kanban_timeout(monkeypatch):
         conn,
         "task-123",
         error=ANY,
-        outcome="timed_out",
+        outcome="blocked",
         release_claim=True,
         end_run=True,
+        report_blocked=True,
         event_payload_extra={"budget_used": 60, "budget_max": 60},
     )
 
@@ -267,7 +268,8 @@ def test_bounded_fallback_records_kanban_failure_when_interrupted(monkeypatch):
     record.assert_called_once()
     args, kwargs = record.call_args
     assert args[1] == "task-456"
-    assert kwargs["outcome"] == "timed_out"
+    assert kwargs["outcome"] == "blocked"
+    assert kwargs["report_blocked"] is True
     assert kwargs["release_claim"] is True
     assert kwargs["end_run"] is True
     assert kwargs["event_payload_extra"]["budget_used"] == 60
@@ -305,7 +307,8 @@ def test_bounded_fallback_records_kanban_failure_when_failed(monkeypatch):
     record.assert_called_once()
     args, kwargs = record.call_args
     assert args[1] == "task-789"
-    assert kwargs["outcome"] == "timed_out"
+    assert kwargs["outcome"] == "blocked"
+    assert kwargs["report_blocked"] is True
 
 
 def test_bounded_fallback_does_not_fire_without_kanban_task(monkeypatch):

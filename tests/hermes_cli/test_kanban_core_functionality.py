@@ -241,8 +241,38 @@ def test_read_worker_log_tail(kanban_home):
 
 
 
-# ---------------------------------------------------------------------------
-# CLI stats / watch / log / notify / daemon parity
+def test_budget_report_blocks_without_breaker_failure(kanban_home):
+    """Iteration exhaustion produces a non-sticky report without spending retries."""
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="budgeted job", assignee="worker")
+        kb.claim_task(conn, tid)
+
+        assert not kbd._record_task_failure(
+            conn,
+            tid,
+            "Iteration budget exhausted (10/10)",
+            outcome="blocked",
+            release_claim=True,
+            end_run=True,
+            report_blocked=True,
+        )
+
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.status == "blocked"
+        assert task.consecutive_failures == 0
+        assert task.block_kind is None
+        event = next(event for event in kb.list_events(conn, tid) if event.kind == "blocked")
+        assert event.payload is not None
+        assert event.payload["sticky"] is False
+        assert event.payload["budget_exhausted"] is True
+        assert kb.recompute_ready(conn) == 1
+        assert kb.get_task(conn, tid).status == "ready"
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -306,6 +336,39 @@ def test_max_runtime_terminates_overrun_worker(kanban_home):
             to_event = next(e for e in events if e.kind == "timed_out")
             assert to_event.payload["limit_seconds"] == 1
             assert to_event.payload["elapsed_seconds"] >= 30
+        finally:
+            conn.close()
+    finally:
+        _kb._pid_alive = original_alive
+
+
+def test_max_runtime_counts_as_infrastructure_failure_not_breaker_failure(kanban_home):
+    """A runtime kill is retryable infrastructure trouble, not worker failure."""
+    import hermes_cli.kanban_db as _kb
+
+    original_alive = _kb._pid_alive
+    _kb._pid_alive = lambda pid: False
+    try:
+        conn = kbc.connect()
+        try:
+            tid = kb.create_task(conn, title="long job", assignee="worker", max_runtime_seconds=1)
+            kb.claim_task(conn, tid)
+            kbd._set_worker_pid(conn, tid, os.getpid())
+            old_started = int(time.time()) - 30
+            with kb.write_txn(conn):
+                conn.execute("UPDATE task_runs SET started_at = ? WHERE id = "
+                             "(SELECT current_run_id FROM tasks WHERE id = ?)", (old_started, tid))
+
+            assert tid in kbd.enforce_max_runtime(conn, signal_fn=lambda *_: None)
+
+            task = kb.get_task(conn, tid)
+            assert task.status == "ready"
+            assert task.consecutive_failures == 0
+            assert task.consecutive_infrastructure_failures == 1
+
+            timed_out = next(event for event in kb.list_events(conn, tid) if event.kind == "timed_out")
+            assert timed_out.payload is not None
+            assert timed_out.payload["infrastructure"] is True
         finally:
             conn.close()
     finally:
